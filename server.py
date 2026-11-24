@@ -79,9 +79,6 @@ LINE_USER_ID        = os.environ.get("LINE_USER_ID", "").strip()
 RAILWAY_DOMAIN      = os.environ.get("RAILWAY_PUBLIC_DOMAIN", "").strip()
 MAC_SERVER_URL      = os.environ.get("MAC_SERVER_URL", "").strip().rstrip("/")
 
-# 動画一時保存ディレクトリ（Railway の /tmp は再起動でリセットされる）
-VIDEO_TMP_DIR = Path("/tmp/line_videos")
-VIDEO_TMP_DIR.mkdir(parents=True, exist_ok=True)
 
 # ─────────────────────────────────────────
 # クライアント初期化
@@ -112,17 +109,6 @@ app = FastAPI(title="LINE秘書")
 @app.get("/")
 def health():
     return {"status": "LINE秘書 稼働中 🤖", "time": now_jst().isoformat()}
-
-
-@app.get("/video/{filename}")
-def serve_video(filename: str):
-    """動画・サムネイルファイルを一時提供（LINE動画メッセージ用）"""
-    path = VIDEO_TMP_DIR / filename
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="File not found")
-    media_type = "video/mp4" if filename.endswith(".mp4") else "image/jpeg"
-    return FileResponse(str(path), media_type=media_type)
-
 
 
 @app.get("/notify")
@@ -175,6 +161,24 @@ def job_result(key: str = "", name: str = ""):
     return {"status": "done", "text": out.read_text()}
 
 
+JARVIS_FORWARD_URL = os.environ.get("JARVIS_FORWARD_URL", "").strip()
+_jarvis_test = {"on": False}   # 澤田さんが「テストモード」と送ると、本人のメッセージも受付へ回して試せる
+
+
+def _forward_to_jarvis(destination: str, raw_events: list, test: bool = False):
+    """澤田さん以外（協力業者さん）からのイベントを JARVIS 協力業者受付（GAS）へそのまま転送する"""
+    try:
+        with httpx.Client(timeout=300, follow_redirects=True) as client:
+            client.post(JARVIS_FORWARD_URL, json={"destination": destination, "events": raw_events, "jarvisTest": test})
+        logger.info(f"Forwarded {len(raw_events)} event(s) to JARVIS")
+    except Exception as e:
+        logger.error(f"JARVIS forward error: {e}", exc_info=True)
+
+
+def _is_test_toggle(e: dict) -> bool:
+    return ((e.get("message") or {}).get("text") or "").strip() == "テストモード"
+
+
 @app.post("/webhook")
 async def webhook(request: Request, background_tasks: BackgroundTasks):
     signature = request.headers.get("X-Line-Signature", "")
@@ -185,6 +189,31 @@ async def webhook(request: Request, background_tasks: BackgroundTasks):
     except InvalidSignatureError:
         logger.warning("Invalid signature")
         raise HTTPException(status_code=400, detail="Invalid signature")
+
+    # 振り分け：澤田さん本人（LINE_USER_ID）以外のイベントは JARVIS 受付へ回す。
+    # LINE_USER_ID か JARVIS_FORWARD_URL が未設定なら、従来どおり全部ここで処理する。
+    if LINE_USER_ID and JARVIS_FORWARD_URL:
+        raw = json.loads(body.decode("utf-8"))
+        raw_events = raw.get("events", [])
+        dest = raw.get("destination", "")
+        mine = [e for e in raw_events if (e.get("source") or {}).get("userId") == LINE_USER_ID]
+        others = [e for e in raw_events if (e.get("source") or {}).get("userId") != LINE_USER_ID]
+        if any(_is_test_toggle(e) for e in mine):
+            _jarvis_test["on"] = not _jarvis_test["on"]
+            background_tasks.add_task(_push, LINE_USER_ID,
+                "テストモードにしました。澤田さんのメッセージも協力業者の受付に回します（もう一度「テストモード」で解除）。"
+                if _jarvis_test["on"] else "テストモードを解除しました。")
+            mine = [e for e in mine if not _is_test_toggle(e)]
+        if others:
+            background_tasks.add_task(_forward_to_jarvis, dest, others)
+        if _jarvis_test["on"]:
+            if mine:
+                background_tasks.add_task(_forward_to_jarvis, dest, mine, True)
+            events = []
+        else:
+            events = [ev for ev in events
+                      if getattr(getattr(ev, "source", None), "user_id", None) == LINE_USER_ID
+                      and (getattr(getattr(ev, "message", None), "text", "") or "").strip() != "テストモード"]
 
     AUDIO_EXTENSIONS = {".m4a", ".mp3", ".wav", ".aac", ".ogg", ".flac", ".mp4"}
 
@@ -210,12 +239,6 @@ async def webhook(request: Request, background_tasks: BackgroundTasks):
             background_tasks.add_task(_push, user_id, "🎙️ 音声を解析中...\n議事録ができたらお送りします")
             background_tasks.add_task(process_voice_to_minutes, msg_id, user_id)
 
-        elif msg_type == "video":
-            user_id = event.source.user_id
-            msg_id  = msg.id
-            logger.info(f"Video detected! user={user_id}, msg={msg_id}")
-            background_tasks.add_task(queue_video, msg_id, user_id)
-
         elif msg_type == "image":
             user_id = event.source.user_id
             msg_id  = msg.id
@@ -227,10 +250,7 @@ async def webhook(request: Request, background_tasks: BackgroundTasks):
             user_id = event.source.user_id
             text = getattr(msg, "text", "")
             logger.info(f"Text message: user={user_id}, text={text[:50]}")
-            if text.strip() in ("変換", "結合", "へんかん", "けつごう"):
-                background_tasks.add_task(flush_pending_videos, user_id)
-            else:
-                background_tasks.add_task(process_text_message, text, user_id)
+            background_tasks.add_task(process_text_message, text, user_id)
 
     return JSONResponse({"status": "ok"})
 
@@ -291,443 +311,11 @@ def process_text_message(text: str, user_id: str):
             }]
         )
         reply = msg.content[0].text
-        _broadcast(reply)
+        _push(user_id, reply)
     except Exception as e:
         logger.error(f"Text processing error: {e}", exc_info=True)
-        _broadcast(f"⚠️ エラーが発生しました\n{str(e)}")
+        _push(user_id, f"⚠️ エラーが発生しました\n{str(e)}")
 
-
-
-# ─────────────────────────────────────────
-# 動画キュー（複数動画の結合対応）
-# 動画受信 → 90秒待機。追加が来れば束ねて、来なければそのまま変換。
-# テキスト「変換」「結合」で即時実行。
-# ─────────────────────────────────────────
-
-ASSETS_DIR = Path(__file__).parent / "assets"
-COLLECT_WINDOW = 90  # 秒
-
-_pending_videos: dict = {}   # user_id -> {"items": [(msg_id, path)], "timer": threading.Timer}
-_pending_lock = threading.Lock()
-
-
-def queue_video(message_id: str, user_id: str):
-    """動画をキューに追加し、90秒の待機タイマーを(再)設定する"""
-    try:
-        path = _download_video(message_id)
-    except Exception as e:
-        logger.error(f"動画DL失敗: {e}", exc_info=True)
-        _push(user_id, f"⚠️ 動画のダウンロードに失敗しました\n{str(e)}")
-        return
-
-    with _pending_lock:
-        entry = _pending_videos.setdefault(user_id, {"items": [], "timer": None})
-        entry["items"].append((message_id, path))
-        n = len(entry["items"])
-        if entry["timer"]:
-            entry["timer"].cancel()
-        t = threading.Timer(COLLECT_WINDOW, flush_pending_videos, args=[user_id])
-        t.daemon = True
-        entry["timer"] = t
-        t.start()
-
-    if n == 1:
-        _push(user_id, "📥 動画を受け取りました（1本目）\n90秒以内に追加の動画を送ると1本のリールに結合します。\nすぐ変換する場合は「変換」と送ってください")
-    else:
-        _push(user_id, f"📥 {n}本目を受け取りました（結合予定）\n続けて送るか、「変換」で開始します")
-
-
-def flush_pending_videos(user_id: str):
-    """キューの動画をリール変換してLINE返信（1本ならそのまま、複数なら結合）"""
-    with _pending_lock:
-        entry = _pending_videos.pop(user_id, None)
-        if entry and entry["timer"]:
-            entry["timer"].cancel()
-
-    if not entry or not entry["items"]:
-        _push(user_id, "🤔 変換待ちの動画がありません。先に動画を送ってください")
-        return
-
-    items = entry["items"]
-    paths = [p for _, p in items]
-    try:
-        if not RAILWAY_DOMAIN:
-            _push(user_id, "⚠️ RAILWAY_PUBLIC_DOMAIN が未設定です")
-            return
-
-        label = f"{len(paths)}本を結合して" if len(paths) > 1 else ""
-        _push(user_id, f"🎬 {label}リール変換中...（ロゴ・キャプション・BGM入り）\n1〜3分ほどかかります")
-
-        ts = now_jst().strftime("%Y%m%d_%H%M%S")
-        out_name   = f"reel_{ts}.mp4"
-        thumb_name = f"thumb_{ts}.jpg"
-        out_path   = str(VIDEO_TMP_DIR / out_name)
-        thumb_path = str(VIDEO_TMP_DIR / thumb_name)
-
-        src = paths[0] if len(paths) == 1 else _mix_segments(paths)
-        _reel_convert_full(src, out_path)
-        _extract_video_thumbnail(out_path, thumb_path)
-
-        base = f"https://{RAILWAY_DOMAIN}"
-        _push_video(user_id,
-                    f"{base}/video/{out_name}",
-                    f"{base}/video/{thumb_name}")
-
-        for p in paths:
-            try: os.unlink(p)
-            except OSError: pass
-        if src not in paths:
-            try: os.unlink(src)
-            except OSError: pass
-        _schedule_delete([out_path, thumb_path], delay=600)
-        logger.info(f"動画処理完了: {out_name}（{len(paths)}本）")
-
-    except Exception as e:
-        logger.error(f"Video error: {e}", exc_info=True)
-        _push(user_id, f"⚠️ 動画処理エラー\n{str(e)}")
-
-
-def _mix_segments(paths: list) -> str:
-    """複数動画から均等に切り出して1本に結合（shokunin mix方式・16秒）"""
-    n = min(len(paths), 4)
-    seg = 16.0 / n
-    tmp_dir = tempfile.mkdtemp(dir=str(VIDEO_TMP_DIR))
-    converted = []
-    for i, p in enumerate(paths[:n]):
-        conv = os.path.join(tmp_dir, f"clip_{i:03d}.mp4")
-        cmd = [FFMPEG, "-y", "-i", p, "-t", str(seg),
-               "-vf", "scale=720:1280:force_original_aspect_ratio=decrease,"
-                      "pad=720:1280:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30",
-               "-threads", "2",
-               "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
-               "-c:a", "aac", "-ar", "44100", "-ac", "2",
-               "-pix_fmt", "yuv420p", conv]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-        if r.returncode != 0:
-            raise RuntimeError(f"クリップ変換失敗({i+1}本目):\n{r.stderr[-300:]}")
-        converted.append(conv)
-
-    out = os.path.join(tmp_dir, "concat.mp4")
-    cmd = [FFMPEG, "-y"]
-    for c in converted:
-        cmd += ["-i", c]
-    fc = "".join(f"[{i}:v][{i}:a]" for i in range(len(converted)))
-    fc += f"concat=n={len(converted)}:v=1:a=1[vout][aout]"
-    cmd += ["-filter_complex", fc, "-map", "[vout]", "-map", "[aout]",
-            "-threads", "2",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
-            "-c:a", "aac", "-pix_fmt", "yuv420p", out]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-    if r.returncode != 0:
-        raise RuntimeError(f"結合失敗:\n{r.stderr[-300:]}")
-    logger.info(f"結合完了: {len(converted)}本 × {seg:.1f}秒")
-    return out
-
-
-# ─────────────────────────────────────────
-# フル版リール変換（ロゴ・2段キャプション・BGM）
-# shokunin_editor.py v2.0 のreel処理をRailway向けに移植（720x1280）
-# ─────────────────────────────────────────
-
-def _find_jp_font():
-    # リポジトリに同梱したフォントを最優先（apt側のNoto CJKが入っていない/パスが違う環境でも
-    # 確実に日本語キャプションが描画されるようにするため）
-    candidates = [
-        str(ASSETS_DIR / "fonts" / "ipaexg.ttf"),
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-    ]
-    for f in candidates:
-        if os.path.exists(f):
-            return f
-    return None
-
-
-def _load_hooks():
-    """assets/hooks.json からフック・サブテキストのペアを読む"""
-    try:
-        with open(ASSETS_DIR / "hooks.json", encoding="utf-8") as f:
-            pairs = json.load(f).get("hooks", [])
-        pairs = [(p["hook"], p["sub"]) for p in pairs if p.get("hook") and p.get("sub")]
-        if pairs:
-            return pairs
-    except Exception as e:
-        logger.warning(f"hooks.json読み込み失敗: {e}")
-    return [("見えない場所ほど、\n丁寧に。", "誰も見ない場所に\n技術者の思想が宿る")]
-
-
-def _extract_frame_b64(video_path: str, ts: str = "00:00:01") -> str | None:
-    """動画から1フレーム抜き出してbase64(jpeg)にする（キャプション内容判定用）"""
-    tmp_jpg = video_path + ".frame.jpg"
-    try:
-        cmd = [FFMPEG, "-y", "-ss", ts, "-i", video_path, "-vframes", "1", "-q:v", "3", tmp_jpg]
-        r = subprocess.run(cmd, capture_output=True, timeout=20)
-        if r.returncode != 0 or not os.path.exists(tmp_jpg):
-            return None
-        with open(tmp_jpg, "rb") as f:
-            return base64.standard_b64encode(f.read()).decode("ascii")
-    except Exception as e:
-        logger.warning(f"フレーム抽出失敗: {e}")
-        return None
-    finally:
-        try: os.unlink(tmp_jpg)
-        except OSError: pass
-
-
-def _generate_contextual_caption(video_path: str):
-    """動画のフレームをClaude Visionに見せ、hooks.jsonと同じトーンで
-    実際の映像内容に合ったフック・サブテキストを生成する。
-    失敗した場合はNoneを返し、呼び出し側でランダム選択にフォールバックする。"""
-    frame_b64 = _extract_frame_b64(video_path)
-    if not frame_b64:
-        return None
-
-    examples = _load_hooks()[:6]
-    examples_text = "\n".join(f"- hook: {h.replace(chr(10),' / ')} / sub: {s.replace(chr(10),' / ')}"
-                               for h, s in examples)
-
-    prompt = f"""この画像は建築現場・施工の様子を撮影した動画の1フレームです。
-画像に写っている作業内容（何をしているか、どの部材か等）を踏まえて、
-SNSリール用のフックテキストとサブテキストを1組作ってください。
-
-トーン・文体は以下の既存例と同じにしてください（同じ雰囲気を踏襲、内容は画像に合わせる）：
-{examples_text}
-
-ルール：
-- hookは13〜16字程度で2行に収まるよう、適切な位置に \\n を1つ入れる
-- subは13〜16字程度で2行に収まるよう、適切な位置に \\n を1つ入れる
-- 画像から具体的に読み取れないなら、無理に決めつけず「施工・現場・丁寧さ」など一般的な職人トーンで書く
-- 出力はJSONのみ、説明文なし
-
-出力形式：
-{{"hook": "...", "sub": "..."}}"""
-
-    try:
-        msg = claude_client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=300,
-            messages=[{
-                "role": "user",
-                "content": [
-                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": frame_b64}},
-                    {"type": "text", "text": prompt},
-                ],
-            }],
-        )
-        text = msg.content[0].text.strip()
-        if text.startswith("```"):
-            text = text.split("```")[1]
-            if text.startswith("json"):
-                text = text[4:]
-        data = json.loads(text.strip())
-        hook, sub = data.get("hook"), data.get("sub")
-        if hook and sub:
-            logger.info(f"映像内容に合わせたキャプション生成: {hook.replace(chr(10),' ')}")
-            return hook, sub
-    except Exception as e:
-        logger.warning(f"キャプション自動生成失敗、ランダム選択にフォールバック: {e}")
-    return None
-
-
-def _make_overlays(w: int, h: int, tmp_dir: str, video_path: str | None = None):
-    """Pillowでロゴ・フック・サブのPNGオーバーレイを生成"""
-    import random as _random
-    import textwrap
-    from PIL import Image, ImageDraw, ImageFont
-
-    font_path = _find_jp_font()
-    contextual = _generate_contextual_caption(video_path) if video_path else None
-    hook_text, sub_text = contextual or _random.choice(_load_hooks())
-
-    # ロゴ（左上・高さ66px = 1080版の2/3スケール）
-    logo_png = os.path.join(tmp_dir, "logo.png")
-    canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    logo_src = ASSETS_DIR / "logo_white.png"
-    if logo_src.exists():
-        logo = Image.open(logo_src).convert("RGBA")
-        lh = 66
-        lw = int(logo.width * lh / logo.height)
-        logo = logo.resize((lw, lh), Image.LANCZOS)
-        canvas.paste(logo, (27, 27), logo)
-    canvas.save(logo_png)
-
-    def _caption(text, font_size, filename):
-        img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(img)
-        try:
-            if not font_path:
-                raise FileNotFoundError("日本語フォントが見つかりません")
-            font = ImageFont.truetype(font_path, font_size)
-        except Exception as e:
-            logger.warning(f"日本語フォント読み込み失敗、デフォルトフォントで代用（文字化けの原因）: {e}")
-            font = ImageFont.load_default()
-        # 手動改行を優先しつつ16文字で折り返し
-        lines = []
-        for seg in text.split("\n"):
-            lines.extend(textwrap.wrap(seg, width=16) or [seg])
-        line_h = font_size + 6
-        total_h = len(lines) * line_h
-        ty = int(h * 0.40) - total_h // 2
-        for i, line in enumerate(lines):
-            bbox = draw.textbbox((0, 0), line, font=font)
-            tw = bbox[2] - bbox[0]
-            tx = (w - tw) // 2
-            cur_y = ty + i * line_h
-            pad = 10
-            draw.rectangle([tx - pad, cur_y - pad // 2,
-                            tx + tw + pad, cur_y + line_h - pad // 2 + pad],
-                           fill=(0, 0, 0, 110))
-            draw.text((tx + 2, cur_y + 2), line, font=font, fill=(0, 0, 0, 150))
-            draw.text((tx, cur_y), line, font=font, fill=(255, 255, 255, 240))
-        path = os.path.join(tmp_dir, filename)
-        img.save(path)
-        return path
-
-    hook_png = _caption(hook_text, 37, "hook.png")
-    sub_png  = _caption(sub_text, 27, "sub.png")
-    logger.info(f"フック: {hook_text.replace(chr(10), ' ')} / サブ: {sub_text.replace(chr(10), ' ')}")
-    return logo_png, hook_png, sub_png
-
-
-def _reel_convert_full(input_path: str, output_path: str):
-    """フル版reel変換: 9:16化 → カラーグレード → ロゴ常時 → フック(0-3s) → サブ(3-7s) → BGM"""
-    w, h = 720, 1280
-    tmp_dir = tempfile.mkdtemp(dir=str(VIDEO_TMP_DIR))
-    try:
-        logo_png, hook_png, sub_png = _make_overlays(w, h, tmp_dir, input_path)
-        bgm = ASSETS_DIR / "motohiko_bgm_reel_30s.mp3"
-        has_bgm = bgm.exists()
-
-        grade = ("eq=contrast=1.08:brightness=0.02:saturation=1.12,"
-                 "colorchannelmixer=rr=1.05:gg=1.0:bb=0.95,"
-                 "vignette=PI/5")
-
-        cmd = [FFMPEG, "-y", "-i", input_path,
-               "-i", logo_png, "-i", hook_png, "-i", sub_png]
-        if has_bgm:
-            cmd += ["-stream_loop", "-1", "-i", str(bgm)]
-
-        fc = (
-            f"[0:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
-            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,{grade}[graded];"
-            f"[graded][1:v]overlay=0:0[logo];"
-            f"[logo][2:v]overlay=0:0:enable='between(t,0,3)'[hook];"
-            f"[hook][3:v]overlay=0:0:enable='between(t,3,7)'[vout]"
-        )
-        if has_bgm:
-            fc += ";[4:a]volume=0.35[aout]"
-            cmd += ["-filter_complex", fc, "-map", "[vout]", "-map", "[aout]", "-shortest"]
-        else:
-            cmd += ["-filter_complex", fc, "-map", "[vout]", "-map", "0:a?"]
-
-        cmd += ["-t", "16", "-threads", "2",
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
-                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
-                "-movflags", "+faststart",
-                output_path]
-
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-        except subprocess.TimeoutExpired:
-            raise RuntimeError("ffmpegタイムアウト（300秒超過）")
-        if result.returncode < 0:
-            raise RuntimeError(f"ffmpegが強制終了されました（signal {-result.returncode}）。メモリ不足の可能性")
-        if result.returncode != 0:
-            raise RuntimeError(f"ffmpeg失敗:\n{result.stderr[-500:]}")
-        logger.info(f"フル版reel変換完了: {output_path}")
-    finally:
-        import shutil
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-
-
-def _wait_for_content_ready(message_id: str, timeout: int = 60, interval: float = 1.5):
-    """動画/音声メッセージのトランスコード完了を待つ。
-    LINEはアップロード直後、content取得可能になるまで時間がかかることがあり、
-    準備前に取得すると壊れたファイルになるため、事前にステータスを確認する。"""
-    url = f"https://api-data.line.me/v2/bot/message/{message_id}/content/transcoding"
-    headers = {"Authorization": f"Bearer {LINE_TOKEN}"}
-    elapsed = 0.0
-    with httpx.Client(timeout=30) as client:
-        while elapsed < timeout:
-            res = client.get(url, headers=headers)
-            if res.status_code == 200:
-                status = res.json().get("status")
-                if status == "succeeded":
-                    return
-                if status == "failed":
-                    raise RuntimeError("LINE側で動画の準備に失敗しました")
-                # "processing" ならもう少し待つ
-            else:
-                # このエンドポイント自体が404等を返す場合は準備不要とみなして先に進む
-                return
-            time.sleep(interval)
-            elapsed += interval
-    raise RuntimeError("動画の準備待ちがタイムアウトしました")
-
-
-def _download_video(message_id: str) -> str:
-    """LINE Content API から動画をダウンロード（準備完了を待ってから取得）"""
-    _wait_for_content_ready(message_id)
-    url     = f"https://api-data.line.me/v2/bot/message/{message_id}/content"
-    headers = {"Authorization": f"Bearer {LINE_TOKEN}"}
-    with httpx.Client(timeout=60) as client:
-        res = client.get(url, headers=headers)
-        res.raise_for_status()
-    tmp = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False)
-    tmp.write(res.content)
-    tmp.close()
-    logger.info(f"動画ダウンロード完了: {len(res.content)//1024}KB")
-    return tmp.name
-
-
-
-def _extract_video_thumbnail(video_path: str, thumb_path: str):
-    """ffmpeg で1秒目フレームをサムネイルとして抽出"""
-    cmd = [
-        FFMPEG, "-y",
-        "-i", video_path,
-        "-ss", "00:00:01", "-vframes", "1", "-q:v", "3",
-        thumb_path,
-    ]
-    result = subprocess.run(cmd, capture_output=True, timeout=30)
-    if result.returncode != 0:
-        raise RuntimeError("サムネイル生成失敗")
-
-
-def _push_video(user_id: str, video_url: str, thumb_url: str):
-    """LINE に動画メッセージを送信"""
-    url     = "https://api.line.me/v2/bot/message/push"
-    token   = LINE_TOKEN.encode("ascii", errors="ignore").decode("ascii")
-    headers = {"Authorization": f"Bearer {token}"}
-    payload = {
-        "to": user_id,
-        "messages": [
-            {"type": "text", "text": "✅ リール変換完了！"},
-            {
-                "type": "video",
-                "originalContentUrl": video_url,
-                "previewImageUrl": thumb_url,
-            },
-        ],
-    }
-    with httpx.Client(timeout=30) as client:
-        res = client.post(url, headers=headers, json=payload)
-        res.raise_for_status()
-    logger.info(f"LINE動画送信完了: {video_url}")
-
-
-def _schedule_delete(paths: list, delay: int = 600):
-    """指定秒後にファイルを削除（バックグラウンドスレッド）"""
-    def _delete():
-        time.sleep(delay)
-        for p in paths:
-            try:
-                os.unlink(p)
-                logger.info(f"Cleaned up: {p}")
-            except Exception:
-                pass
-    threading.Thread(target=_delete, daemon=True).start()
 
 
 def _download_audio(message_id: str) -> str:
